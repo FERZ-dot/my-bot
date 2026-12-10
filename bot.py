@@ -49,11 +49,16 @@ def on_handler_error(exception):
 bot.exception_handler = on_handler_error
 
 # ============================================
-# 2. ПОДКЛЮЧЕНИЕ К MONGODB (Python 3.12)
+# 2. ПОДКЛЮЧЕНИЕ К MONGODB (с отключённым TLS)
 # ============================================
 
 print("🔄 Подключаюсь к MongoDB...")
 try:
+    # Проверяем, есть ли tls=false в URL
+    if 'tls=false' not in DATABASE_URL:
+        DATABASE_URL += '&tls=false'
+        print("⚠️ Добавил tls=false к DATABASE_URL")
+    
     mongo_client = MongoClient(
         DATABASE_URL,
         serverSelectionTimeoutMS=10000,
@@ -63,66 +68,10 @@ try:
         retryWrites=True,
         w='majority'
     )
-    # Проверяем подключение
     mongo_client.admin.command('ping')
     print("✅ MongoDB подключена успешно!")
 except Exception as e:
-    print(f"❌ Ошибка подключения к MongoDB: {e}")
-    # Запасной вариант с отключением SSL проверки
-    try:
-        import ssl
-        mongo_client = MongoClient(
-            DATABASE_URL,
-            serverSelectionTimeoutMS=10000,
-            connectTimeoutMS=10000,
-            socketTimeoutMS=45000,
-            tls=True,
-            tlsAllowInvalidCertificates=True,
-            tlsAllowInvalidHostnames=True,
-            ssl_cert_reqs=ssl.CERT_NONE
-        )
-        mongo_client.admin.command('ping')
-        print("✅ MongoDB подключена через запасной вариант!")
-    except Exception as e2:
-        print(f"❌ Запасной вариант тоже не работает: {e2}")
-
-db = mongo_client['secret_bot_db']
-
-# Коллекции MongoDB
-users_col = db['users']
-subscriptions_col = db['subscriptions']
-expenses_col = db['expenses']
-incomes_col = db['incomes']
-todos_col = db['todos']
-reminders_col = db['reminders']
-referrals_col = db['referrals']
-links_col = db['links']
-warranties_col = db['warranties']
-inbox_col = db['inbox']
-ideas_col = db['ideas']
-important_dates_col = db['important_dates']
-budgets_col = db['budgets']
-recurring_col = db['recurring']
-payments_col = db['payment_history']
-
-# Настройки Webhook
-WEBHOOK_URL_PATH = f"/{TOKEN}"
-WEBHOOK_HOST = "0.0.0.0"
-WEBHOOK_PORT = int(os.environ.get('PORT', 8080))
-
-# Flask приложение
-app = Flask(__name__)
-
-# Константы монетизации
-PLANS = {
-    '1_month': {'name': '1 месяц', 'stars': 50, 'days': 30, 'price_rub': 100, 'description': 'Подписка на 1 месяц со всеми AI-функциями'},
-    '3_months': {'name': '3 месяца', 'stars': 140, 'days': 90, 'price_rub': 275, 'description': 'Подписка на 3 месяца (экономия 7%)'},
-    '6_months': {'name': '6 месяцев', 'stars': 250, 'days': 180, 'price_rub': 500, 'description': 'Подписка на 6 месяцев (экономия 17%)'},
-    '12_months': {'name': '12 месяцев', 'stars': 400, 'days': 365, 'price_rub': 800, 'description': 'Подписка на 1 год (экономия 33%)'}
-}
-TRIAL_DAYS = 30
-REFERRAL_BONUS_DAYS = 30
-PAID_ACTIONS = ['save_link', 'generate_dinner', 'add_warranty', 'plan_trip', 'get_ai_insights', 'save_inbox', 'export', 'search_expenses']
+    print(f"❌ Ошибка подключения к MongoDB: {e}")', 'search_expenses']
 
 # ============================================
 # 3. УСТАНОВКА WEBHOOK
