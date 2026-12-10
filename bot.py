@@ -10,7 +10,12 @@ import time
 import json
 import requests
 import re
+import logging
+import traceback
 from datetime import datetime, timedelta
+
+# Включаем логирование
+logging.basicConfig(level=logging.INFO)
 
 # ============================================
 # 1. НАСТРОЙКИ И ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ
@@ -21,18 +26,37 @@ GROQ_API_KEY = os.environ.get('GROQ_API_KEY')
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY')
 DATABASE_URL = os.environ.get('DATABASE_URL')
 
-# ⚠️ КРИТИЧЕСКИ ВАЖНО: Замените на ваш реальный URL из логов Render!
-# В ваших логах было: https://my-bot-zzqq.onrender.com
+# ⚠️ ВАЖНО: Замените на ваш реальный URL из логов Render!
 RENDER_URL = os.environ.get('RENDER_URL', 'https://my-bot-zzqq.onrender.com')
 
 print(f"!!! DEBUG: TOKEN = '{TOKEN[:10]}...'")
 print(f"!!! DEBUG: RENDER_URL = '{RENDER_URL}'")
+print(f"!!! DEBUG: DATABASE_URL = '{DATABASE_URL[:30] if DATABASE_URL else 'EMPTY'}...'")
 
 # Инициализация клиентов
 bot = telebot.TeleBot(TOKEN)
 groq_client = Groq(api_key=GROQ_API_KEY)
 client_genai = genai.Client(api_key=GEMINI_API_KEY)
-mongo_client = MongoClient(DATABASE_URL)
+
+# Обработчик ошибок для бота
+def on_handler_error(exception):
+    print("!!! HANDLER ERROR >>>", exception.exception)
+    traceback.print_exception(
+        type(exception.exception),
+        exception.exception,
+        exception.exception.__traceback__
+    )
+
+bot.exception_handler = on_handler_error
+
+# Подключение к MongoDB
+try:
+    mongo_client = MongoClient(DATABASE_URL, serverSelectionTimeoutMS=5000)
+    mongo_client.server_info()
+    print("✅ MongoDB подключена успешно!")
+except Exception as e:
+    print(f"❌ Ошибка подключения к MongoDB: {e}")
+
 db = mongo_client['secret_bot_db']
 
 # Коллекции MongoDB
@@ -72,10 +96,8 @@ REFERRAL_BONUS_DAYS = 30
 PAID_ACTIONS = ['save_link', 'generate_dinner', 'add_warranty', 'plan_trip', 'get_ai_insights', 'save_inbox', 'export', 'search_expenses']
 
 # ============================================
-# 2. 🚨 УСТАНОВКА WEBHOOK СРАЗУ ПРИ ИМПОРТЕ
+# 2. УСТАНОВКА WEBHOOK СРАЗУ ПРИ ИМПОРТЕ
 # ============================================
-# Это КРИТИЧЕСКИ важно! Gunicorn не запускает if __name__ == '__main__',
-# поэтому webhook нужно устанавливать глобально, при загрузке модуля.
 
 try:
     print("🔄 Удаляю старый вебхук...")
@@ -99,96 +121,191 @@ except Exception as e:
     print(f"❌ Ошибка установки вебхука: {e}")
 
 # ============================================
-# 3. ФУНКЦИИ РАБОТЫ С БАЗОЙ ДАННЫХ (MongoDB)
+# 3. ФУНКЦИИ РАБОТЫ С БАЗОЙ ДАННЫХ
 # ============================================
 
 def ensure_user(user_id, username=None):
-    users_col.update_one({'user_id': user_id}, {'$setOnInsert': {'user_id': user_id, 'username': username, 'created_at': datetime.now()}}, upsert=True)
+    try:
+        users_col.update_one(
+            {'user_id': user_id},
+            {'$setOnInsert': {'user_id': user_id, 'username': username, 'created_at': datetime.now()}},
+            upsert=True
+        )
+    except Exception as e:
+        print(f"❌ Ошибка ensure_user: {e}")
 
 def get_user_subscription(user_id):
-    return subscriptions_col.find_one({'user_id': user_id})
+    try:
+        return subscriptions_col.find_one({'user_id': user_id})
+    except Exception as e:
+        print(f"❌ Ошибка get_user_subscription: {e}")
+        return None
 
 def is_user_active(user_id):
-    sub = get_user_subscription(user_id)
-    if not sub: return False
-    today = datetime.now()
-    if not sub.get('trial_used') and sub.get('trial_end') and today < sub['trial_end']: return True
-    if sub.get('end_date') and today < sub['end_date']: return True
-    return False
+    try:
+        sub = get_user_subscription(user_id)
+        if not sub: return False
+        today = datetime.now()
+        if not sub.get('trial_used') and sub.get('trial_end') and today < sub['trial_end']: return True
+        if sub.get('end_date') and today < sub['end_date']: return True
+        return False
+    except Exception as e:
+        print(f"❌ Ошибка is_user_active: {e}")
+        return False
 
 def activate_trial(user_id):
-    sub = get_user_subscription(user_id)
-    if sub: return sub.get('trial_end')
-    trial_end = datetime.now() + timedelta(days=TRIAL_DAYS)
-    subscriptions_col.insert_one({'user_id': user_id, 'trial_used': False, 'trial_end': trial_end, 'subscription': None})
-    return trial_end
+    try:
+        sub = get_user_subscription(user_id)
+        if sub:
+            return sub.get('trial_end')
+        trial_end = datetime.now() + timedelta(days=TRIAL_DAYS)
+        subscriptions_col.insert_one({
+            'user_id': user_id,
+            'trial_used': False,
+            'trial_end': trial_end,
+            'subscription': None
+        })
+        return trial_end
+    except Exception as e:
+        print(f"❌ Ошибка activate_trial: {e}")
+        return datetime.now() + timedelta(days=TRIAL_DAYS)
 
 def activate_subscription(user_id, plan_id, stars_paid):
-    if plan_id not in PLANS: return None
-    plan = PLANS[plan_id]
-    sub = get_user_subscription(user_id)
-    new_end = (sub['end_date'] if sub and sub.get('end_date') and sub['end_date'] > datetime.now() else datetime.now()) + timedelta(days=plan['days'])
-    
-    subscriptions_col.update_one({'user_id': user_id}, {'$set': {'trial_used': True, 'subscription': {'plan': plan_id, 'plan_name': plan['name'], 'end_date': new_end, 'stars_paid': stars_paid}}}, upsert=True)
-    payments_col.insert_one({'user_id': user_id, 'plan': plan_id, 'plan_name': plan['name'], 'stars': stars_paid, 'date': datetime.now()})
-    return new_end
+    try:
+        if plan_id not in PLANS: return None
+        plan = PLANS[plan_id]
+        sub = get_user_subscription(user_id)
+        new_end = (sub['end_date'] if sub and sub.get('end_date') and sub['end_date'] > datetime.now() else datetime.now()) + timedelta(days=plan['days'])
+        
+        subscriptions_col.update_one(
+            {'user_id': user_id},
+            {'$set': {'trial_used': True, 'subscription': {'plan': plan_id, 'plan_name': plan['name'], 'end_date': new_end, 'stars_paid': stars_paid}}},
+            upsert=True
+        )
+        payments_col.insert_one({
+            'user_id': user_id,
+            'plan': plan_id,
+            'plan_name': plan['name'],
+            'stars': stars_paid,
+            'date': datetime.now()
+        })
+        return new_end
+    except Exception as e:
+        print(f"❌ Ошибка activate_subscription: {e}")
+        return None
 
 def add_bonus_days(user_id, days, reason):
-    sub = get_user_subscription(user_id)
-    new_end = (sub['end_date'] if sub and sub.get('end_date') and sub['end_date'] > datetime.now() else datetime.now()) + timedelta(days=days)
-    subscriptions_col.update_one({'user_id': user_id}, {'$set': {'trial_used': True, 'subscription': {'plan': 'bonus', 'plan_name': f'Бонус ({reason})', 'end_date': new_end, 'stars_paid': 0}}}, upsert=True)
-    payments_col.insert_one({'user_id': user_id, 'plan': 'bonus', 'plan_name': f'Бонус: {reason}', 'bonus_days': days, 'date': datetime.now()})
-    return new_end
+    try:
+        sub = get_user_subscription(user_id)
+        new_end = (sub['end_date'] if sub and sub.get('end_date') and sub['end_date'] > datetime.now() else datetime.now()) + timedelta(days=days)
+        subscriptions_col.update_one(
+            {'user_id': user_id},
+            {'$set': {'trial_used': True, 'subscription': {'plan': 'bonus', 'plan_name': f'Бонус ({reason})', 'end_date': new_end, 'stars_paid': 0}}},
+            upsert=True
+        )
+        payments_col.insert_one({
+            'user_id': user_id,
+            'plan': 'bonus',
+            'plan_name': f'Бонус: {reason}',
+            'bonus_days': days,
+            'date': datetime.now()
+        })
+        return new_end
+    except Exception as e:
+        print(f"❌ Ошибка add_bonus_days: {e}")
+        return None
 
 def process_referral(new_user_id, referrer_id):
-    if new_user_id == referrer_id: return False, "Нельзя пригласить самого себя"
-    if referrals_col.find_one({'referred_user_id': new_user_id}): return False, "Уже приглашен"
-    
-    users_col.update_one({'user_id': new_user_id}, {'$set': {'referrer_id': referrer_id}})
-    referrals_col.insert_one({'referrer_id': referrer_id, 'referred_user_id': new_user_id, 'bonus_given': True, 'date': datetime.now()})
-    
-    ref_count = referrals_col.count_documents({'referrer_id': referrer_id})
-    new_end = add_bonus_days(referrer_id, REFERRAL_BONUS_DAYS, f"Реферал #{ref_count}")
-    return True, new_end
+    try:
+        if new_user_id == referrer_id: return False, "Нельзя пригласить самого себя"
+        if referrals_col.find_one({'referred_user_id': new_user_id}): return False, "Уже приглашен"
+        
+        users_col.update_one({'user_id': new_user_id}, {'$set': {'referrer_id': referrer_id}})
+        referrals_col.insert_one({
+            'referrer_id': referrer_id,
+            'referred_user_id': new_user_id,
+            'bonus_given': True,
+            'date': datetime.now()
+        })
+        
+        ref_count = referrals_col.count_documents({'referrer_id': referrer_id})
+        new_end = add_bonus_days(referrer_id, REFERRAL_BONUS_DAYS, f"Реферал #{ref_count}")
+        return True, new_end
+    except Exception as e:
+        print(f"❌ Ошибка process_referral: {e}")
+        return False, str(e)
 
 def get_referral_link(user_id):
-    bot_info = bot.get_me()
-    return f"https://t.me/{bot_info.username}?start=ref_{user_id}"
+    try:
+        bot_info = bot.get_me()
+        return f"https://t.me/{bot_info.username}?start=ref_{user_id}"
+    except Exception as e:
+        print(f"❌ Ошибка get_referral_link: {e}")
+        return "Ошибка получения ссылки"
 
 def get_referral_stats(user_id):
-    count = referrals_col.count_documents({'referrer_id': user_id})
-    return {'count': count, 'bonus_days': count * REFERRAL_BONUS_DAYS}
+    try:
+        count = referrals_col.count_documents({'referrer_id': user_id})
+        return {'count': count, 'bonus_days': count * REFERRAL_BONUS_DAYS}
+    except Exception as e:
+        print(f"❌ Ошибка get_referral_stats: {e}")
+        return {'count': 0, 'bonus_days': 0}
 
-# --- CRUD для основных сущностей ---
-def add_expense(user_id, amount, category, date): 
-    expenses_col.insert_one({'user_id': user_id, 'amount': amount, 'category': category, 'date': date})
+# CRUD функции
+def add_expense(user_id, amount, category, date):
+    try:
+        expenses_col.insert_one({'user_id': user_id, 'amount': amount, 'category': category, 'date': date})
+    except Exception as e:
+        print(f"❌ Ошибка add_expense: {e}")
 
-def get_user_expenses(user_id, limit=20): 
-    return list(expenses_col.find({'user_id': user_id}).sort('date', -1).limit(limit))
+def get_user_expenses(user_id, limit=20):
+    try:
+        return list(expenses_col.find({'user_id': user_id}).sort('date', -1).limit(limit))
+    except Exception as e:
+        print(f"❌ Ошибка get_user_expenses: {e}")
+        return []
 
-def add_todo(user_id, text, due_date=None): 
-    todos_col.insert_one({'user_id': user_id, 'text': text, 'due_date': due_date, 'completed': False, 'created_at': datetime.now()})
+def add_todo(user_id, text, due_date=None):
+    try:
+        todos_col.insert_one({
+            'user_id': user_id,
+            'text': text,
+            'due_date': due_date,
+            'completed': False,
+            'created_at': datetime.now()
+        })
+    except Exception as e:
+        print(f"❌ Ошибка add_todo: {e}")
 
-def get_user_todos(user_id): 
-    return list(todos_col.find({'user_id': user_id, 'completed': False}))
+def get_user_todos(user_id):
+    try:
+        return list(todos_col.find({'user_id': user_id, 'completed': False}))
+    except Exception as e:
+        print(f"❌ Ошибка get_user_todos: {e}")
+        return []
 
-def complete_todo(todo_id, user_id): 
-    todos_col.update_one({'_id': todo_id, 'user_id': user_id}, {'$set': {'completed': True, 'completed_at': datetime.now()}})
+def add_reminder(user_id, text, trigger_time):
+    try:
+        reminders_col.insert_one({
+            'user_id': user_id,
+            'text': text,
+            'trigger_time': trigger_time
+        })
+    except Exception as e:
+        print(f"❌ Ошибка add_reminder: {e}")
 
-def add_reminder(user_id, text, trigger_time): 
-    reminders_col.insert_one({'user_id': user_id, 'text': text, 'trigger_time': trigger_time})
+def get_expired_reminders():
+    try:
+        return list(reminders_col.find({'trigger_time': {'$lte': datetime.now()}}))
+    except Exception as e:
+        print(f"❌ Ошибка get_expired_reminders: {e}")
+        return []
 
-def get_expired_reminders(): 
-    return list(reminders_col.find({'trigger_time': {'$lte': datetime.now()}}))
-
-def delete_reminder(reminder_id): 
-    reminders_col.delete_one({'_id': reminder_id})
-
-def add_warranty(user_id, item, description, purchase_date, warranty_end, warranty_months): 
-    warranties_col.insert_one({'user_id': user_id, 'item': item, 'description': description, 'purchase_date': purchase_date, 'warranty_end': warranty_end, 'warranty_months': warranty_months})
-
-def get_user_warranties(user_id): 
-    return list(warranties_col.find({'user_id': user_id}).sort('warranty_end', 1))
+def delete_reminder(reminder_id):
+    try:
+        reminders_col.delete_one({'_id': reminder_id})
+    except Exception as e:
+        print(f"❌ Ошибка delete_reminder: {e}")
 
 # ============================================
 # 4. AI ФУНКЦИИ
@@ -215,10 +332,11 @@ def recognize_receipt(file_id):
         return None
 
 def process_natural_language(user_message):
-    system_prompt = f"""Ты — умный помощник. Определи действие и верни СТРОГО JSON.
+    try:
+        system_prompt = f"""Ты — умный помощник. Определи действие и верни СТРОГО JSON.
 Действия: add_expense (amount, category), add_todo (text, due_date), add_reminder (time, text), chat (text), unknown.
 Время: {datetime.now().strftime('%Y-%m-%d %H:%M')}"""
-    try:
+        
         response = groq_client.chat.completions.create(
             model="qwen/qwen3.8-27b",
             messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_message}],
@@ -226,7 +344,8 @@ def process_natural_language(user_message):
         )
         result_text = response.choices[0].message.content.strip().replace('```json', '').replace('```', '').strip()
         return json.loads(result_text)
-    except:
+    except Exception as e:
+        print(f"❌ Ошибка process_natural_language: {e}")
         return {'action': 'unknown', 'message': 'Не понял'}
 
 # ============================================
@@ -235,64 +354,80 @@ def process_natural_language(user_message):
 
 @bot.message_handler(commands=['start'])
 def start_message(message):
-    user_id = message.chat.id
-    ensure_user(user_id, message.from_user.username)
-    trial_end = activate_trial(user_id)
-    
-    referrer_id = None
-    if message.text and ' ' in message.text:
-        parts = message.text.split()
-        if len(parts) > 1 and parts[1].startswith('ref_'):
-            try: referrer_id = int(parts[1].replace('ref_', ''))
-            except: pass
+    try:
+        print(f"📥 Получен /start от user_id={message.chat.id}")
+        user_id = message.chat.id
+        ensure_user(user_id, message.from_user.username)
+        trial_end = activate_trial(user_id)
+        
+        # Защита от битой записи
+        if not trial_end:
+            trial_end = datetime.now() + timedelta(days=TRIAL_DAYS)
+        
+        print(f"✅ trial_end={trial_end}")
+        
+        referrer_id = None
+        if message.text and ' ' in message.text:
+            parts = message.text.split()
+            if len(parts) > 1 and parts[1].startswith('ref_'):
+                try: referrer_id = int(parts[1].replace('ref_', ''))
+                except: pass
 
-    referral_msg = ""
-    if referrer_id:
-        success, result = process_referral(user_id, referrer_id)
-        if success:
-            referral_msg = f"\n\n🎁 Тебя пригласил друг! Тебе доступен триал."
-            try:
-                bot.send_message(referrer_id, f"🎉 Твой друг присоединился! +{REFERRAL_BONUS_DAYS} дней подписки.", parse_mode='Markdown')
-            except: pass
+        referral_msg = ""
+        if referrer_id:
+            success, result = process_referral(user_id, referrer_id)
+            if success:
+                referral_msg = f"\n\n🎁 Тебя пригласил друг! Тебе доступен триал."
+                try:
+                    bot.send_message(referrer_id, f"🎉 Твой друг присоединился! +{REFERRAL_BONUS_DAYS} дней подписки.")
+                except: pass
 
-    text = f"""👋 *Привет! Я твой AI-помощник.*
+        text = f"""👋 *Привет! Я твой AI-помощник.*
 🎁 *Триал до {trial_end.strftime('%d.%m.%Y')}*{referral_msg}
 
 💰 `500 кофе` — запись расхода
 📸 *Отправь фото чека* — я распознаю покупки и найду гарантии!
 📝 `напомни через час позвонить`
 ⭐ Нажми кнопку ниже для тарифов."""
-    
-    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    kb.add(types.KeyboardButton("⭐ Подписка"), types.KeyboardButton("📝 Мои дела"))
-    bot.send_message(user_id, text, parse_mode='Markdown', reply_markup=kb)
+        
+        kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+        kb.add(types.KeyboardButton("⭐ Подписка"), types.KeyboardButton("📝 Мои дела"))
+        bot.send_message(user_id, text, parse_mode='Markdown', reply_markup=kb)
+        print(f"✅ Ответ отправлен user_id={user_id}")
+    except Exception as e:
+        print(f"❌ Ошибка в start_message: {e}")
+        traceback.print_exc()
 
 @bot.message_handler(func=lambda m: m.text == "⭐ Подписка")
 def show_subscription(message):
-    status = get_user_subscription(message.chat.id)
-    ref_stats = get_referral_stats(message.chat.id)
-    
-    if status and status.get('subscription'):
-        header = f"✅ Подписка: {status['subscription']['plan_name']} до {status['end_date'].strftime('%d.%m.%Y')}"
-    else:
-        header = "⏰ Подписка неактивна"
+    try:
+        status = get_user_subscription(message.chat.id)
+        ref_stats = get_referral_stats(message.chat.id)
         
-    ref_text = f"\n🎁 Приглашено друзей: {ref_stats['count']} (+{ref_stats['bonus_days']} дн)" if ref_stats['count'] > 0 else ""
-    
-    text = f"{header}{ref_text}\n\n💎 Тарифы:\n• 1 мес — 50⭐\n• 3 мес — 140⭐\n• 6 мес — 250⭐\n• 12 мес — 400⭐"
-    
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(types.InlineKeyboardButton("🎁 Моя реферальная ссылка", callback_data="referral_link"))
-    for pid, p in PLANS.items():
-        kb.add(types.InlineKeyboardButton(f"{p['name']} — {p['stars']}⭐", callback_data=f"buy_{pid}"))
+        if status and status.get('subscription'):
+            header = f"✅ Подписка: {status['subscription']['plan_name']} до {status['end_date'].strftime('%d.%m.%Y')}"
+        else:
+            header = "⏰ Подписка неактивна"
+            
+        ref_text = f"\n🎁 Приглашено друзей: {ref_stats['count']} (+{ref_stats['bonus_days']} дн)" if ref_stats['count'] > 0 else ""
         
-    bot.send_message(message.chat.id, text, reply_markup=kb)
+        text = f"{header}{ref_text}\n\n💎 Тарифы:\n• 1 мес — 50⭐\n• 3 мес — 140⭐\n• 6 мес — 250⭐\n• 12 мес — 400⭐"
+        
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(types.InlineKeyboardButton("🎁 Моя реферальная ссылка", callback_data="referral_link"))
+        for pid, p in PLANS.items():
+            kb.add(types.InlineKeyboardButton(f"{p['name']} — {p['stars']}⭐", callback_data=f"buy_{pid}"))
+            
+        bot.send_message(message.chat.id, text, reply_markup=kb)
+    except Exception as e:
+        print(f"❌ Ошибка в show_subscription: {e}")
+        traceback.print_exc()
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('buy_'))
 def handle_buy(call):
-    plan_id = call.data.replace('buy_', '')
-    plan = PLANS[plan_id]
     try:
+        plan_id = call.data.replace('buy_', '')
+        plan = PLANS[plan_id]
         bot.send_invoice(
             call.message.chat.id, title=f"Подписка: {plan['name']}", description=plan['description'],
             payload=f"sub_{call.message.chat.id}_{plan_id}_{int(time.time())}",
@@ -300,15 +435,19 @@ def handle_buy(call):
         )
         bot.answer_callback_query(call.id, "💳 Переходим к оплате...")
     except Exception as e:
+        print(f"❌ Ошибка в handle_buy: {e}")
         bot.answer_callback_query(call.id, f"❌ Ошибка: {str(e)[:50]}")
 
 @bot.callback_query_handler(func=lambda call: call.data == 'referral_link')
 def handle_referral(call):
-    link = get_referral_link(call.message.chat.id)
-    stats = get_referral_stats(call.message.chat.id)
-    text = f"🎁 Твоя ссылка:\n`{link}`\n\n📊 Друзей: {stats['count']}\nБонусных дней: {stats['bonus_days']}"
-    bot.send_message(call.message.chat.id, text, parse_mode='Markdown')
-    bot.answer_callback_query(call.id, "Ссылка готова!")
+    try:
+        link = get_referral_link(call.message.chat.id)
+        stats = get_referral_stats(call.message.chat.id)
+        text = f"🎁 Твоя ссылка:\n`{link}`\n\n📊 Друзей: {stats['count']}\nБонусных дней: {stats['bonus_days']}"
+        bot.send_message(call.message.chat.id, text, parse_mode='Markdown')
+        bot.answer_callback_query(call.id, "Ссылка готова!")
+    except Exception as e:
+        print(f"❌ Ошибка в handle_referral: {e}")
 
 @bot.pre_checkout_query_handler(func=lambda query: True)
 def pre_checkout(query):
@@ -316,115 +455,105 @@ def pre_checkout(query):
 
 @bot.message_handler(content_types=['successful_payment'])
 def successful_payment(message):
-    payload = message.successful_payment.invoice_payload
-    parts = payload.split('_')
-    if len(parts) >= 3:
-        user_id, plan_id, stars = int(parts[1]), parts[2], message.successful_payment.total_amount
-        new_end = activate_subscription(user_id, plan_id, stars)
-        bot.send_message(user_id, f"✅ Оплата прошла! Подписка до {new_end.strftime('%d.%m.%Y')}", parse_mode='Markdown')
+    try:
+        payload = message.successful_payment.invoice_payload
+        parts = payload.split('_')
+        if len(parts) >= 3:
+            user_id, plan_id, stars = int(parts[1]), parts[2], message.successful_payment.total_amount
+            new_end = activate_subscription(user_id, plan_id, stars)
+            bot.send_message(user_id, f"✅ Оплата прошла! Подписка до {new_end.strftime('%d.%m.%Y')}")
+    except Exception as e:
+        print(f"❌ Ошибка в successful_payment: {e}")
 
 @bot.message_handler(content_types=['photo'])
 def handle_photo(message):
-    if not is_user_active(message.chat.id):
-        bot.reply_to(message, "Для распознавания чеков нужна активная подписка или триал. Нажми ⭐ Подписка.")
-        return
-    
-    msg = bot.send_message(message.chat.id, "🧾 Анализирую чек...")
-    items = recognize_receipt(message.photo[-1].file_id)
-    
-    if not items:
-        bot.edit_message_text("❌ Не удалось распознать чек. Попробуй сделать фото четче.", message.chat.id, msg.message_id)
-        return
-    
-    total = sum(item['price'] for item in items)
-    receipt_list = '\n'.join([f"{i+1}. {item['name']} — {item['price']}₽" for i, item in enumerate(items)])
-    
-    if not hasattr(bot, 'pending_receipts'): bot.pending_receipts = {}
-    bot.pending_receipts[message.chat.id] = {'items': items, 'total': total, 'date': message.date}
-    
-    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    kb.add(types.KeyboardButton("✅ Записать все"), types.KeyboardButton("❌ Отменить"))
-    
-    bot.edit_message_text(f"🧾 *Распознал чек:*\n\n{receipt_list}\n\n💰 *Итого: {total}₽*\n\nЗаписать?", message.chat.id, msg.message_id, parse_mode='Markdown', reply_markup=kb)
-    
-    threading.Thread(target=check_warranties_in_receipt, args=(message.chat.id, items, message.date), daemon=True).start()
-
-def check_warranties_in_receipt(chat_id, items, date):
-    time.sleep(2)
-    warranty_items = [i for i in items if any(kw in i['name'].lower() for kw in ['наушники', 'телефон', 'ноутбук', 'зарядка', 'tv', 'телевизор', 'blender', 'чайник'])]
-    if not warranty_items: return
-    
-    if not hasattr(bot, 'pending_warranties'): bot.pending_warranties = {}
-    bot.pending_warranties[chat_id] = {'items': warranty_items, 'date': date}
-    
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(types.InlineKeyboardButton("✅ Добавить гарантии", callback_data="add_all_warranties"))
-    kb.add(types.InlineKeyboardButton("❌ Не нужно", callback_data="skip_warranties"))
-    
-    w_list = '\n'.join([f"• {i['name']}" for i in warranty_items])
-    bot.send_message(chat_id, f"🛡️ *Найдены товары с гарантией:*\n{w_list}\n\nДобавить в раздел гарантий?", parse_mode='Markdown', reply_markup=kb)
-
-@bot.callback_query_handler(func=lambda call: call.data == 'add_all_warranties')
-def add_warranties_cb(call):
-    if not hasattr(bot, 'pending_warranties') or call.message.chat.id not in bot.pending_warranties:
-        return bot.answer_callback_query(call.id, "Данные устарели")
-    
-    data = bot.pending_warranties[call.message.chat.id]
-    count = 0
-    for item in data['items']:
-        purchase_date = datetime.fromtimestamp(data['date'])
-        warranty_end = purchase_date + timedelta(days=365)
-        add_warranty(call.message.chat.id, item['name'], "Авто-определение из чека", purchase_date.strftime('%Y-%m-%d'), warranty_end.strftime('%Y-%m-%d'), 12)
-        count += 1
-    
-    del bot.pending_warranties[call.message.chat.id]
-    bot.edit_message_text(f"✅ Добавлено {count} гарантий!", call.message.chat.id, call.message.message_id)
-    bot.answer_callback_query(call.id, f"Добавлено {count}")
+    try:
+        if not is_user_active(message.chat.id):
+            bot.reply_to(message, "Для распознавания чеков нужна активная подписка или триал. Нажми ⭐ Подписка.")
+            return
+        
+        msg = bot.send_message(message.chat.id, "🧾 Анализирую чек...")
+        items = recognize_receipt(message.photo[-1].file_id)
+        
+        if not items:
+            bot.edit_message_text("❌ Не удалось распознать чек. Попробуй сделать фото четче.", message.chat.id, msg.message_id)
+            return
+        
+        total = sum(item['price'] for item in items)
+        receipt_list = '\n'.join([f"{i+1}. {item['name']} — {item['price']}₽" for i, item in enumerate(items)])
+        
+        if not hasattr(bot, 'pending_receipts'): bot.pending_receipts = {}
+        bot.pending_receipts[message.chat.id] = {'items': items, 'total': total, 'date': message.date}
+        
+        kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+        kb.add(types.KeyboardButton("✅ Записать все"), types.KeyboardButton("❌ Отменить"))
+        
+        bot.edit_message_text(f"🧾 *Распознал чек:*\n\n{receipt_list}\n\n💰 *Итого: {total}₽*\n\nЗаписать?", message.chat.id, msg.message_id, parse_mode='Markdown', reply_markup=kb)
+    except Exception as e:
+        print(f"❌ Ошибка в handle_photo: {e}")
+        traceback.print_exc()
 
 @bot.message_handler(func=lambda m: m.text == "✅ Записать все")
 def confirm_receipt(message):
-    if not hasattr(bot, 'pending_receipts') or message.chat.id not in bot.pending_receipts: return
-    data = bot.pending_receipts[message.chat.id]
-    for item in data['items']:
-        add_expense(message.chat.id, float(item['price']), "Продукты/Покупки", datetime.fromtimestamp(data['date']))
-    del bot.pending_receipts[message.chat.id]
-    bot.send_message(message.chat.id, f"✅ Записано {len(data['items'])} покупок на {data['total']}₽", reply_markup=types.ReplyKeyboardRemove())
+    try:
+        if not hasattr(bot, 'pending_receipts') or message.chat.id not in bot.pending_receipts: return
+        data = bot.pending_receipts[message.chat.id]
+        for item in data['items']:
+            add_expense(message.chat.id, float(item['price']), "Продукты/Покупки", datetime.fromtimestamp(data['date']))
+        del bot.pending_receipts[message.chat.id]
+        bot.send_message(message.chat.id, f"✅ Записано {len(data['items'])} покупок на {data['total']}₽", reply_markup=types.ReplyKeyboardRemove())
+    except Exception as e:
+        print(f"❌ Ошибка в confirm_receipt: {e}")
 
 @bot.message_handler(func=lambda m: m.text == "❌ Отменить")
 def cancel_receipt(message):
-    if hasattr(bot, 'pending_receipts') and message.chat.id in bot.pending_receipts:
-        del bot.pending_receipts[message.chat.id]
-    bot.send_message(message.chat.id, "❌ Чек не записан", reply_markup=types.ReplyKeyboardRemove())
+    try:
+        if hasattr(bot, 'pending_receipts') and message.chat.id in bot.pending_receipts:
+            del bot.pending_receipts[message.chat.id]
+        bot.send_message(message.chat.id, "❌ Чек не записан", reply_markup=types.ReplyKeyboardRemove())
+    except Exception as e:
+        print(f"❌ Ошибка в cancel_receipt: {e}")
 
 @bot.message_handler(func=lambda m: m.text == "📝 Мои дела")
 def show_todos(message):
-    todos = get_user_todos(message.chat.id)
-    if not todos:
-        return bot.reply_to(message, "📝 Список дел пуст!")
-    
-    text = "📝 *Мои дела:*\n\n" + '\n'.join([f"{i+1}. {t['text']}" for i, t in enumerate(todos)])
-    bot.reply_to(message, text, parse_mode='Markdown')
+    try:
+        todos = get_user_todos(message.chat.id)
+        if not todos:
+            return bot.reply_to(message, "📝 Список дел пуст!")
+        
+        text = "📝 *Мои дела:*\n\n" + '\n'.join([f"{i+1}. {t['text']}" for i, t in enumerate(todos)])
+        bot.reply_to(message, text, parse_mode='Markdown')
+    except Exception as e:
+        print(f"❌ Ошибка в show_todos: {e}")
 
 @bot.message_handler(func=lambda m: True)
 def handle_text(message):
-    if message.text in ["✅ Записать все", "❌ Отменить", "⭐ Подписка", "📝 Мои дела"]: return
-    
-    if not is_user_active(message.chat.id):
-        return bot.reply_to(message, "Для использования AI-функций нужна подписка или триал. Нажми ⭐ Подписка.")
-    
-    result = process_natural_language(message.text)
-    action = result.get('action')
-    
-    if action == 'add_expense':
-        add_expense(message.chat.id, result.get('amount'), result.get('category'), datetime.now())
-        bot.reply_to(message, f"✅ Записал: {result.get('amount')}₽ на {result.get('category')}")
-    elif action == 'add_todo':
-        add_todo(message.chat.id, result.get('text'))
-        bot.reply_to(message, f"📝 Добавил задачу: {result.get('text')}")
-    elif action == 'chat':
-        bot.reply_to(message, result.get('text', 'Не понял вопрос'))
-    else:
-        bot.reply_to(message, "❌ Не понял команду. Попробуй: '100 кофе' или 'напомни через час'")
+    try:
+        if message.text in ["✅ Записать все", "❌ Отменить", "⭐ Подписка", "📝 Мои дела"]: return
+        
+        print(f"📥 Получен текст: '{message.text}' от user_id={message.chat.id}")
+        
+        if not is_user_active(message.chat.id):
+            return bot.reply_to(message, "Для использования AI-функций нужна подписка или триал. Нажми ⭐ Подписка.")
+        
+        result = process_natural_language(message.text)
+        action = result.get('action')
+        
+        print(f"🤖 AI распознал: {action}")
+        
+        if action == 'add_expense':
+            add_expense(message.chat.id, result.get('amount'), result.get('category'), datetime.now())
+            bot.reply_to(message, f"✅ Записал: {result.get('amount')}₽ на {result.get('category')}")
+        elif action == 'add_todo':
+            add_todo(message.chat.id, result.get('text'))
+            bot.reply_to(message, f"📝 Добавил задачу: {result.get('text')}")
+        elif action == 'chat':
+            bot.reply_to(message, result.get('text', 'Не понял вопрос'))
+        else:
+            bot.reply_to(message, "❌ Не понял команду. Попробуй: '100 кофе' или 'напомни через час'")
+    except Exception as e:
+        print(f"❌ Ошибка в handle_text: {e}")
+        traceback.print_exc()
 
 # ============================================
 # 6. ФОНОВЫЕ ЗАДАЧИ
@@ -449,12 +578,17 @@ def check_reminders_loop():
 
 @app.route(WEBHOOK_URL_PATH, methods=['POST'])
 def webhook():
-    if request.headers.get('content-type') == 'application/json':
-        json_string = request.get_data().decode('utf-8')
-        update = telebot.types.Update.de_json(json_string)
-        bot.process_new_updates([update])
+    try:
+        if request.headers.get('content-type') == 'application/json':
+            json_string = request.get_data().decode('utf-8')
+            update = telebot.types.Update.de_json(json_string)
+            bot.process_new_updates([update])
+            return '', 200
+        return 'Error', 403
+    except Exception as e:
+        print("!!! WEBHOOK ERROR >>>", e)
+        traceback.print_exc()
         return '', 200
-    return 'Error', 403
 
 @app.route('/')
 def home():
@@ -465,15 +599,12 @@ def health():
     return "OK", 200
 
 # ============================================
-# 8. ЛОКАЛЬНЫЙ ЗАПУСК (только для тестов на вашем ПК)
+# 8. ЛОКАЛЬНЫЙ ЗАПУСК
 # ============================================
 
 if __name__ == '__main__':
     print("🚀 Локальный запуск бота...")
     print(f"🔗 Webhook: {WEBHOOK_FULL_URL}")
     
-    # Запускаем фоновую проверку напоминаний
     threading.Thread(target=check_reminders_loop, daemon=True).start()
-    
-    # Запускаем Flask сервер локально
     app.run(host=WEBHOOK_HOST, port=WEBHOOK_PORT)
