@@ -49,31 +49,42 @@ def on_handler_error(exception):
 bot.exception_handler = on_handler_error
 
 # ============================================
-# 2. ПОДКЛЮЧЕНИЕ К MONGODB С ИСПРАВЛЕНИЕМ SSL
+# 2. ПОДКЛЮЧЕНИЕ К MONGODB (Python 3.12)
 # ============================================
 
 print("🔄 Подключаюсь к MongoDB...")
 try:
-    # ✅ ИСПРАВЛЕНИЕ: добавляем tlsAllowInvalidCertificates=True для Python 3.14
     mongo_client = MongoClient(
         DATABASE_URL,
         serverSelectionTimeoutMS=10000,
-        tls=True,
-        tlsAllowInvalidCertificates=True,
-        tlsAllowInvalidHostnames=True
+        connectTimeoutMS=10000,
+        socketTimeoutMS=45000,
+        maxPoolSize=10,
+        retryWrites=True,
+        w='majority'
     )
-    mongo_client.server_info()
+    # Проверяем подключение
+    mongo_client.admin.command('ping')
     print("✅ MongoDB подключена успешно!")
 except Exception as e:
     print(f"❌ Ошибка подключения к MongoDB: {e}")
-    # Пробуем альтернативный способ через параметры в URL
+    # Запасной вариант с отключением SSL проверки
     try:
-        alt_url = DATABASE_URL + '&tlsAllowInvalidCertificates=true' if '?' in DATABASE_URL else DATABASE_URL + '?tlsAllowInvalidCertificates=true'
-        mongo_client = MongoClient(alt_url, serverSelectionTimeoutMS=10000)
-        mongo_client.server_info()
-        print("✅ MongoDB подключена через альтернативный URL!")
+        import ssl
+        mongo_client = MongoClient(
+            DATABASE_URL,
+            serverSelectionTimeoutMS=10000,
+            connectTimeoutMS=10000,
+            socketTimeoutMS=45000,
+            tls=True,
+            tlsAllowInvalidCertificates=True,
+            tlsAllowInvalidHostnames=True,
+            ssl_cert_reqs=ssl.CERT_NONE
+        )
+        mongo_client.admin.command('ping')
+        print("✅ MongoDB подключена через запасной вариант!")
     except Exception as e2:
-        print(f"❌ Альтернативное подключение тоже не работает: {e2}")
+        print(f"❌ Запасной вариант тоже не работает: {e2}")
 
 db = mongo_client['secret_bot_db']
 
