@@ -26,7 +26,6 @@ GROQ_API_KEY = os.environ.get('GROQ_API_KEY')
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY')
 DATABASE_URL = os.environ.get('DATABASE_URL')
 
-# ⚠️ ВАЖНО: Замените на ваш реальный URL из логов Render!
 RENDER_URL = os.environ.get('RENDER_URL', 'https://my-bot-zzqq.onrender.com')
 
 print(f"!!! DEBUG: TOKEN = '{TOKEN[:10]}...'")
@@ -49,13 +48,32 @@ def on_handler_error(exception):
 
 bot.exception_handler = on_handler_error
 
-# Подключение к MongoDB
+# ============================================
+# 2. ПОДКЛЮЧЕНИЕ К MONGODB С ИСПРАВЛЕНИЕМ SSL
+# ============================================
+
+print("🔄 Подключаюсь к MongoDB...")
 try:
-    mongo_client = MongoClient(DATABASE_URL, serverSelectionTimeoutMS=5000)
+    # ✅ ИСПРАВЛЕНИЕ: добавляем tlsAllowInvalidCertificates=True для Python 3.14
+    mongo_client = MongoClient(
+        DATABASE_URL,
+        serverSelectionTimeoutMS=10000,
+        tls=True,
+        tlsAllowInvalidCertificates=True,
+        tlsAllowInvalidHostnames=True
+    )
     mongo_client.server_info()
     print("✅ MongoDB подключена успешно!")
 except Exception as e:
     print(f"❌ Ошибка подключения к MongoDB: {e}")
+    # Пробуем альтернативный способ через параметры в URL
+    try:
+        alt_url = DATABASE_URL + '&tlsAllowInvalidCertificates=true' if '?' in DATABASE_URL else DATABASE_URL + '?tlsAllowInvalidCertificates=true'
+        mongo_client = MongoClient(alt_url, serverSelectionTimeoutMS=10000)
+        mongo_client.server_info()
+        print("✅ MongoDB подключена через альтернативный URL!")
+    except Exception as e2:
+        print(f"❌ Альтернативное подключение тоже не работает: {e2}")
 
 db = mongo_client['secret_bot_db']
 
@@ -96,7 +114,7 @@ REFERRAL_BONUS_DAYS = 30
 PAID_ACTIONS = ['save_link', 'generate_dinner', 'add_warranty', 'plan_trip', 'get_ai_insights', 'save_inbox', 'export', 'search_expenses']
 
 # ============================================
-# 2. УСТАНОВКА WEBHOOK СРАЗУ ПРИ ИМПОРТЕ
+# 3. УСТАНОВКА WEBHOOK
 # ============================================
 
 try:
@@ -114,14 +132,14 @@ try:
     info = bot.get_webhook_info()
     print(f"📡 Telegram подтвердил URL: {info.url}")
     if info.url == "":
-        print("❌ ВНИМАНИЕ: Telegram вернул пустой URL! Проверьте RENDER_URL.")
+        print("❌ ВНИМАНИЕ: Telegram вернул пустой URL!")
     else:
         print("🎉 Вебхук успешно зарегистрирован!")
 except Exception as e:
     print(f"❌ Ошибка установки вебхука: {e}")
 
 # ============================================
-# 3. ФУНКЦИИ РАБОТЫ С БАЗОЙ ДАННЫХ
+# 4. ФУНКЦИИ РАБОТЫ С БАЗОЙ ДАННЫХ
 # ============================================
 
 def ensure_user(user_id, username=None):
@@ -251,7 +269,6 @@ def get_referral_stats(user_id):
         print(f"❌ Ошибка get_referral_stats: {e}")
         return {'count': 0, 'bonus_days': 0}
 
-# CRUD функции
 def add_expense(user_id, amount, category, date):
     try:
         expenses_col.insert_one({'user_id': user_id, 'amount': amount, 'category': category, 'date': date})
@@ -308,7 +325,7 @@ def delete_reminder(reminder_id):
         print(f"❌ Ошибка delete_reminder: {e}")
 
 # ============================================
-# 4. AI ФУНКЦИИ
+# 5. AI ФУНКЦИИ
 # ============================================
 
 def recognize_receipt(file_id):
@@ -349,7 +366,7 @@ def process_natural_language(user_message):
         return {'action': 'unknown', 'message': 'Не понял'}
 
 # ============================================
-# 5. TELEGRAM HANDLERS
+# 6. TELEGRAM HANDLERS
 # ============================================
 
 @bot.message_handler(commands=['start'])
@@ -360,7 +377,6 @@ def start_message(message):
         ensure_user(user_id, message.from_user.username)
         trial_end = activate_trial(user_id)
         
-        # Защита от битой записи
         if not trial_end:
             trial_end = datetime.now() + timedelta(days=TRIAL_DAYS)
         
@@ -556,7 +572,7 @@ def handle_text(message):
         traceback.print_exc()
 
 # ============================================
-# 6. ФОНОВЫЕ ЗАДАЧИ
+# 7. ФОНОВЫЕ ЗАДАЧИ
 # ============================================
 
 def check_reminders_loop():
@@ -573,7 +589,7 @@ def check_reminders_loop():
             print(f"Ошибка в check_reminders_loop: {e}")
 
 # ============================================
-# 7. FLASK МАРШРУТЫ (WEBHOOK)
+# 8. FLASK МАРШРУТЫ (WEBHOOK)
 # ============================================
 
 @app.route(WEBHOOK_URL_PATH, methods=['POST'])
@@ -599,7 +615,7 @@ def health():
     return "OK", 200
 
 # ============================================
-# 8. ЛОКАЛЬНЫЙ ЗАПУСК
+# 9. ЛОКАЛЬНЫЙ ЗАПУСК
 # ============================================
 
 if __name__ == '__main__':
